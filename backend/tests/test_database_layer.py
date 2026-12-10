@@ -19,10 +19,18 @@ def test_base_metadata_uses_naming_convention() -> None:
     assert Base.metadata.naming_convention["pk"] == "pk_%(table_name)s"
 
 
-def test_alembic_has_single_baseline_head() -> None:
+def test_alembic_has_single_linear_head() -> None:
     config = Config(str(BACKEND_DIR / "alembic.ini"))
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == ["0001_baseline"]
+    assert script.get_heads() == ["0002_projects_requirements"]
+    revisions = [rev.revision for rev in script.walk_revisions()]
+    assert revisions == ["0002_projects_requirements", "0001_baseline"]
+
+
+def test_models_are_registered_on_metadata() -> None:
+    import app.models  # noqa: F401  (registers all models)
+
+    assert {"projects", "project_requirements"} <= set(Base.metadata.tables)
 
 
 def test_session_rolls_back_and_closes_on_error(settings: Settings) -> None:

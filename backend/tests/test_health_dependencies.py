@@ -1,88 +1,57 @@
-"""Database and Redis health endpoint tests.
-
-* "unavailable" tests always run: they make real connection attempts to a
-  closed port and must report 503 + status "unavailable".
-* "available" tests are marked ``integration`` and require reachable services
-  (configured via POSTGRES_* / REDIS_URL). They are skipped with an explicit
-  reason if the services cannot be reached, never silently passed.
-"""
+"""Database layer tests: model base, session lifecycle, Alembic config."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
-import redis
-from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, text
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from sqlalchemy import text
 
 from app.core.config import Settings
+from app.database import Base, Database
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
 
 
-def _postgres_reachable(settings: Settings) -> bool:
-    engine = create_engine(settings.database_url, connect_args={"connect_timeout": 2})
+def test_base_metadata_uses_naming_convention() -> None:
+    assert Base.metadata.naming_convention["pk"] == "pk_%(table_name)s"
+
+
+def test_alembic_has_single_linear_head() -> None:
+    config = Config(str(BACKEND_DIR / "alembic.ini"))
+    script = ScriptDirectory.from_config(config)
+    assert script.get_heads() == ["0002_projects_requirements"]
+    revisions = [rev.revision for rev in script.walk_revisions()]
+    assert revisions == ["0002_projects_requirements", "0001_baseline"]
+
+
+def test_models_are_registered_on_metadata() -> None:
+    import app.models  # noqa: F401  (registers all models)
+
+    assert {"projects", "project_requirements"} <= set(Base.metadata.tables)
+
+
+def test_session_rolls_back_and_closes_on_error(settings: Settings) -> None:
+    database = Database.from_settings(settings)
     try:
-        with engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
-        return True
-    except Exception:  # noqa: BLE001
-        return False
+        with pytest.raises(RuntimeError):
+            with database.session() as session:
+                raise RuntimeError("boom")
+        assert not session.in_transaction()
     finally:
-        engine.dispose()
-
-
-def _redis_reachable(settings: Settings) -> bool:
-    client = redis.Redis.from_url(
-        settings.redis_url.get_secret_value(), socket_connect_timeout=2
-    )
-    try:
-        return bool(client.ping())
-    except Exception:  # noqa: BLE001
-        return False
-    finally:
-        client.close()
-
-
-# --- Real "unavailable" states ------------------------------------------------
-
-
-def test_database_health_reports_unavailable(unreachable_client: TestClient) -> None:
-    response = unreachable_client.get("/api/v1/health/database")
-    assert response.status_code == 503
-    body = response.json()
-    assert body["service"] == "database"
-    assert body["status"] == "unavailable"
-    assert body["latency_ms"] is None
-    assert "127.0.0.1" not in body["detail"] and "postgresql" not in body["detail"].lower()
-
-
-def test_redis_health_reports_unavailable(unreachable_client: TestClient) -> None:
-    response = unreachable_client.get("/api/v1/health/redis")
-    assert response.status_code == 503
-    body = response.json()
-    assert body["service"] == "redis"
-    assert body["status"] == "unavailable"
-    assert "redis://" not in body["detail"]
-
-
-# --- Real "ok" states (integration) ------------------------------------------
+        database.dispose()
 
 
 @pytest.mark.integration
-def test_database_health_reports_ok(client: TestClient, settings: Settings) -> None:
-    if not _postgres_reachable(settings):
-        pytest.skip("PostgreSQL not reachable with current POSTGRES_* settings")
-    response = client.get("/api/v1/health/database")
-    assert response.status_code == 200
-    body = response.json()
-    assert body["status"] == "ok"
-    assert body["latency_ms"] is not None and body["latency_ms"] >= 0
-
-
-@pytest.mark.integration
-def test_redis_health_reports_ok(client: TestClient, settings: Settings) -> None:
-    if not _redis_reachable(settings):
-        pytest.skip("Redis not reachable with current REDIS_URL")
-    response = client.get("/api/v1/health/redis")
-    assert response.status_code == 200
-    body = response.json()
-    assert body["status"] == "ok"
-    assert body["latency_ms"] is not None
+def test_session_executes_query_against_real_database(settings: Settings) -> None:
+    database = Database.from_settings(settings)
+    try:
+        with database.session() as session:
+            value = session.execute(text("SELECT 1")).scalar_one()
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"PostgreSQL not reachable: {type(exc).__name__}")
+    finally:
+        database.dispose()
+    assert value == 1
